@@ -1,0 +1,4 @@
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.android.gms.vision.** { *; }
+-keep class androidx.camera.camera2.Camera2Config$DefaultProvider { *; }
+-keepclassmembers class * implements androidx.camera.core.CameraXConfig$Provider { public <init>(); }

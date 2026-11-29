@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SnapOCR</string>
+    <string name="copy_all">Copy All</string>
+    <string name="copy_selected">Copy Selected</string>
+    <string name="copied_all">Copied all text</string>
+    <string name="copied_selected">Copied selected text</string>
+    <string name="mode_lines">Lines</string>
+    <string name="mode_blocks">Blocks</string>
+    <string name="recognizing_text">Recognizing text…</string>
+    <string name="no_text_detected">No text detected. Tap retake.</string>
+    <string name="tap_box_hint">Tap highlighted text (%1$d found)</string>
+    <string name="permission_title">Camera Access Needed</string>
+    <string name="permission_message">SnapOCR needs camera access to scan text on-device.</string>
+    <string name="grant_camera_permission">Allow Camera</string>
+    <string name="error_camera_init">Camera error: %1$s</string>
+    <string name="error_capture_failed">Capture failed: %1$s</string>
+    <string name="error_image_decode">Could not decode photo.</string>
+    <string name="error_model_downloading">OCR model downloading via Google Play Services. Retry shortly.</string>
+    <string name="error_ocr_failed">OCR failed: %1$s</string>
+    <string name="cd_retake">Retake</string>
+    <string name="cd_clear">Clear</string>
+    <string name="cd_flash">Flash</string>
+    <string name="cd_capture">Capture</string>
+</resources>
