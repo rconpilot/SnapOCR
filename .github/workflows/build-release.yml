@@ -1,0 +1,697 @@
+name: Build SnapOCR Release APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate SnapOCR Android Project
+        run: |
+          python3 - << 'PYEOF'
+          from pathlib import Path
+
+          files = {}
+
+          files["settings.gradle.kts"] = """pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "SnapOCR"
+          include(":app")
+          """
+
+          files["build.gradle.kts"] = """plugins {
+              id("com.android.application") version "8.9.1" apply false
+              id("org.jetbrains.kotlin.android") version "2.1.20" apply false
+          }
+          """
+
+          files["gradle.properties"] = """org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          android.enableResourceOptimizations=true
+          """
+
+          files["app/build.gradle.kts"] = """plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.snapocr.app"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.snapocr.app"
+                  minSdk = 24
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0.0"
+                  resourceConfigurations += listOf("en", "fa", "ar")
+              }
+              buildTypes {
+                  release {
+                      isMinifyEnabled = true
+                      isShrinkResources = true
+                      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+                      signingConfig = signingConfigs.getByName("debug")
+                  }
+              }
+              buildFeatures {
+                  viewBinding = true
+                  buildConfig = false
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              packaging {
+                  resources {
+                      excludes += listOf("/META-INF/{AL2.0,LGPL2.1}", "META-INF/DEPENDENCIES", "META-INF/*.kotlin_module")
+                  }
+              }
+          }
+          dependencies {
+              val camerax = "1.5.3"
+              implementation("androidx.core:core-ktx:1.15.0")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.activity:activity-ktx:1.10.1")
+              implementation("androidx.exifinterface:exifinterface:1.3.7")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("androidx.camera:camera-core:$camerax")
+              implementation("androidx.camera:camera-camera2:$camerax")
+              implementation("androidx.camera:camera-lifecycle:$camerax")
+              implementation("androidx.camera:camera-view:$camerax")
+              implementation("com.google.android.gms:play-services-mlkit-text-recognition:19.0.1")
+              testImplementation("junit:junit:4.13.2")
+          }
+          """
+
+          files["app/proguard-rules.pro"] = """-keep class com.google.mlkit.** { *; }
+          -keep class com.google.android.gms.vision.** { *; }
+          -keep class androidx.camera.camera2.Camera2Config$DefaultProvider { *; }
+          -keepclassmembers class * implements androidx.camera.core.CameraXConfig$Provider { public <init>(); }
+          """
+
+          files["app/src/main/AndroidManifest.xml"] = """<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-feature android:name="android.hardware.camera" android:required="true" />
+              <uses-permission android:name="android.permission.CAMERA" />
+              <application
+                  android:allowBackup="false"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.SnapOCR">
+                  <meta-data android:name="com.google.mlkit.vision.DEPENDENCIES" android:value="ocr" />
+                  <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          """
+
+          files["app/src/main/java/com/snapocr/app/OcrEngine.kt"] = """package com.snapocr.app
+
+          import android.graphics.Bitmap
+          import com.google.mlkit.common.MlKitException
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import kotlin.math.abs
+
+          enum class Granularity { LINE, BLOCK }
+
+          data class Box(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+              val height: Int get() = bottom - top
+              val centerX: Float get() = (left + right) / 2f
+              val centerY: Float get() = (top + bottom) / 2f
+          }
+
+          data class TextRegion(val id: Int, val text: String, val box: Box, val granularity: Granularity)
+          data class OcrResult(val lines: List<TextRegion>, val blocks: List<TextRegion>, val fullText: String)
+
+          interface OcrEngine {
+              fun recognize(bitmap: Bitmap, onSuccess: (OcrResult) -> Unit, onError: (Throwable) -> Unit)
+              fun close()
+              companion object {
+                  private val RTL = Regex("[\\u0600-\\u06FF\\u0750-\\u077F\\uFB50-\\uFDFF\\uFE70-\\uFEFF]")
+                  fun containsRtlScript(text: String): Boolean = RTL.containsMatchIn(text)
+                  fun sortForReadingOrder(regions: List<TextRegion>): List<TextRegion> {
+                      if (regions.size <= 1) return regions
+                      val isRtl = regions.any { containsRtlScript(it.text) }
+                      val tol = (regions.map { it.box.height.coerceAtLeast(1) }.average() * 0.6).coerceAtLeast(12.0)
+                      val rows = mutableListOf<MutableList<TextRegion>>()
+                      for (r in regions.sortedBy { it.box.top }) {
+                          val row = rows.lastOrNull { grp -> abs(r.box.centerY - grp.map { it.box.centerY }.average()) <= tol }
+                          if (row != null) row.add(r) else rows.add(mutableListOf(r))
+                      }
+                      return rows.flatMap { row -> if (isRtl) row.sortedByDescending { it.box.right } else row.sortedBy { it.box.left } }
+                  }
+              }
+          }
+
+          class MlKitOcrEngine : OcrEngine {
+              private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+              override fun recognize(bitmap: Bitmap, onSuccess: (OcrResult) -> Unit, onError: (Throwable) -> Unit) {
+                  recognizer.process(InputImage.fromBitmap(bitmap, 0))
+                      .addOnSuccessListener { vt ->
+                          val lines = mutableListOf<TextRegion>()
+                          val blocks = mutableListOf<TextRegion>()
+                          var id = 0
+                          for (b in vt.textBlocks) {
+                              b.boundingBox?.let { if (b.text.isNotBlank()) blocks.add(TextRegion(id++, b.text.trim(), Box(it.left, it.top, it.right, it.bottom), Granularity.BLOCK)) }
+                              for (l in b.lines) {
+                                  l.boundingBox?.let { if (l.text.isNotBlank()) lines.add(TextRegion(id++, l.text.trim(), Box(it.left, it.top, it.right, it.bottom), Granularity.LINE)) }
+                              }
+                          }
+                          onSuccess(OcrResult(lines, blocks, vt.text.trim()))
+                      }
+                      .addOnFailureListener(onError)
+              }
+              override fun close() = recognizer.close()
+              companion object {
+                  fun isModelDownloading(e: Throwable): Boolean = e is MlKitException && e.errorCode == MlKitException.UNAVAILABLE
+              }
+          }
+          """
+
+          files["app/src/main/java/com/snapocr/app/OcrOverlayView.kt"] = """package com.snapocr.app
+
+          import android.content.Context
+          import android.graphics.*
+          import android.util.AttributeSet
+          import android.view.MotionEvent
+          import android.view.View
+          import kotlin.math.hypot
+          import kotlin.math.min
+
+          class OcrOverlayView @JvmOverloads constructor(
+              context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
+          ) : View(context, attrs, defStyleAttr) {
+              private var imgW = 0; private var imgH = 0
+              private var regions: List<TextRegion> = emptyList()
+              private val selectedIds = LinkedHashSet<Int>()
+              private var scale = 1f; private var offX = 0f; private var offY = 0f
+              private val d = resources.displayMetrics.density
+              private val rect = RectF()
+              private val fillN = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(42, 255, 255, 255); style = Paint.Style.FILL }
+              private val strokeN = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(190, 255, 255, 255); style = Paint.Style.STROKE; strokeWidth = 1.5f * d }
+              private val fillS = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(95, 56, 189, 248); style = Paint.Style.FILL }
+              private val strokeS = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(14, 165, 233); style = Paint.Style.STROKE; strokeWidth = 2.5f * d }
+
+              var onSelectionChanged: ((List<TextRegion>) -> Unit)? = null
+
+              fun setOcrData(w: Int, h: Int, list: List<TextRegion>) {
+                  imgW = w; imgH = h; regions = list; selectedIds.clear()
+                  updateTransform(); invalidate(); onSelectionChanged?.invoke(emptyList())
+              }
+              fun clearSelection() {
+                  if (selectedIds.isEmpty()) return
+                  selectedIds.clear(); invalidate(); onSelectionChanged?.invoke(emptyList())
+              }
+              fun getSelectedRegions(): List<TextRegion> = OcrEngine.sortForReadingOrder(regions.filter { it.id in selectedIds })
+
+              override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) { super.onSizeChanged(w, h, oldw, oldh); updateTransform() }
+              private fun updateTransform() {
+                  if (width <= 0 || height <= 0 || imgW <= 0 || imgH <= 0) { scale = 1f; offX = 0f; offY = 0f; return }
+                  scale = min(width.toFloat() / imgW, height.toFloat() / imgH)
+                  offX = (width - imgW * scale) / 2f; offY = (height - imgH * scale) / 2f
+              }
+              override fun onDraw(canvas: Canvas) {
+                  super.onDraw(canvas)
+                  if (regions.isEmpty() || imgW <= 0 || imgH <= 0) return
+                  for (r in regions) {
+                      val b = r.box
+                      rect.set(offX + b.left * scale, offY + b.top * scale, offX + b.right * scale, offY + b.bottom * scale)
+                      val sel = r.id in selectedIds
+                      canvas.drawRoundRect(rect, 6f * d, 6f * d, if (sel) fillS else fillN)
+                      canvas.drawRoundRect(rect, 6f * d, 6f * d, if (sel) strokeS else strokeN)
+                  }
+              }
+              override fun onTouchEvent(event: MotionEvent): Boolean {
+                  if (regions.isEmpty() || scale <= 0f) return false
+                  if (event.action == MotionEvent.ACTION_DOWN) return true
+                  if (event.action == MotionEvent.ACTION_UP) {
+                      val ix = (event.x - offX) / scale; val iy = (event.y - offY) / scale; val pad = (8f * d) / scale
+                      var best: TextRegion? = null; var bestD = Float.MAX_VALUE
+                      for (r in regions) {
+                          val b = r.box
+                          if (ix >= b.left - pad && ix <= b.right + pad && iy >= b.top - pad && iy <= b.bottom + pad) {
+                              val dist = hypot((ix - b.centerX).toDouble(), (iy - b.centerY).toDouble()).toFloat()
+                              if (dist < bestD) { bestD = dist; best = r }
+                          }
+                      }
+                      if (best != null) {
+                          if (!selectedIds.remove(best.id)) selectedIds.add(best.id)
+                          performClick(); invalidate(); onSelectionChanged?.invoke(getSelectedRegions())
+                      } else if (selectedIds.isNotEmpty()) clearSelection()
+                      return true
+                  }
+                  return super.onTouchEvent(event)
+              }
+              override fun performClick(): Boolean = super.performClick()
+          }
+          """
+
+          files["app/src/main/java/com/snapocr/app/MainActivity.kt"] = """package com.snapocr.app
+
+          import android.Manifest
+          import android.content.*
+          import android.content.pm.PackageManager
+          import android.graphics.*
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.util.Size
+          import android.widget.Toast
+          import androidx.activity.OnBackPressedCallback
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.camera.core.*
+          import androidx.camera.core.resolutionselector.*
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.core.content.ContextCompat
+          import androidx.core.view.isVisible
+          import androidx.exifinterface.media.ExifInterface
+          import com.snapocr.app.databinding.ActivityMainBinding
+          import java.io.File
+          import java.util.concurrent.ExecutorService
+          import java.util.concurrent.Executors
+          import kotlin.math.max
+
+          class MainActivity : AppCompatActivity() {
+              private lateinit var binding: ActivityMainBinding
+              private lateinit var cameraExecutor: ExecutorService
+              private lateinit var ocrEngine: OcrEngine
+              private var cameraProvider: ProcessCameraProvider? = null
+              private var camera: Camera? = null
+              private var imageCapture: ImageCapture? = null
+              private var isTorchOn = false
+              private var capturedBitmap: Bitmap? = null
+              private var lastOcrResult: OcrResult? = null
+              private var granularity = Granularity.LINE
+              private var isResultMode = false
+              private var isBusy = false
+
+              private val requestPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+                  showPermOverlay(!granted)
+                  if (granted) startCamera()
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  binding = ActivityMainBinding.inflate(layoutInflater)
+                  setContentView(binding.root)
+                  cameraExecutor = Executors.newSingleThreadExecutor()
+                  ocrEngine = MlKitOcrEngine()
+                  setupControls()
+                  onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                      override fun handleOnBackPressed() {
+                          if (isResultMode) returnToCamera() else { isEnabled = false; onBackPressedDispatcher.onBackPressed() }
+                      }
+                  })
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                      showPermOverlay(false); startCamera()
+                  } else requestPerm.launch(Manifest.permission.CAMERA)
+              }
+
+              private fun setupControls() {
+                  binding.btnCapture.setOnClickListener { if (!isBusy) capturePhoto() }
+                  binding.btnFlash.setOnClickListener {
+                      val cam = camera ?: return@setOnClickListener
+                      if (!cam.cameraInfo.hasFlashUnit()) return@setOnClickListener
+                      isTorchOn = !isTorchOn
+                      cam.cameraControl.enableTorch(isTorchOn)
+                      binding.btnFlash.setImageResource(if (isTorchOn) R.drawable.ic_flash_on else R.drawable.ic_flash_off)
+                  }
+                  binding.btnRetake.setOnClickListener { returnToCamera() }
+                  binding.btnGranularity.setOnClickListener {
+                      granularity = if (granularity == Granularity.LINE) Granularity.BLOCK else Granularity.LINE
+                      val res = lastOcrResult ?: return@setOnClickListener
+                      val bmp = capturedBitmap ?: return@setOnClickListener
+                      val regions = activeRegions(res)
+                      binding.ocrOverlay.setOcrData(bmp.width, bmp.height, regions)
+                      binding.btnGranularity.text = getString(if (granularity == Granularity.LINE) R.string.mode_lines else R.string.mode_blocks)
+                      binding.txtHint.text = getString(R.string.tap_box_hint, regions.size)
+                  }
+                  binding.btnCopyAll.setOnClickListener {
+                      val res = lastOcrResult ?: return@setOnClickListener
+                      val txt = res.fullText.ifBlank { OcrEngine.sortForReadingOrder(res.lines).joinToString("\\n") { it.text } }
+                      copyText(txt, getString(R.string.copied_all))
+                  }
+                  binding.btnCopySelected.setOnClickListener {
+                      val sel = binding.ocrOverlay.getSelectedRegions()
+                      if (sel.isNotEmpty()) copyText(sel.joinToString("\\n") { it.text }, getString(R.string.copied_selected))
+                  }
+                  binding.btnClearSelection.setOnClickListener { binding.ocrOverlay.clearSelection() }
+                  binding.btnGrantPermission.setOnClickListener {
+                      if (shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)) requestPerm.launch(Manifest.permission.CAMERA)
+                      else startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+                  }
+                  binding.ocrOverlay.onSelectionChanged = { sel ->
+                      binding.selectionCard.isVisible = sel.isNotEmpty()
+                      binding.txtHint.isVisible = sel.isEmpty()
+                      if (sel.isNotEmpty()) binding.txtSelectedText.text = sel.joinToString("\\n") { it.text }
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED && binding.permissionContainer.isVisible) {
+                      showPermOverlay(false); if (!isResultMode) startCamera()
+                  }
+              }
+
+              private fun showPermOverlay(show: Boolean) {
+                  binding.permissionContainer.isVisible = show
+                  binding.cameraControls.isVisible = !show && !isResultMode
+              }
+
+              private fun startCamera() {
+                  val future = ProcessCameraProvider.getInstance(this)
+                  future.addListener({
+                      try {
+                          val provider = future.get(); cameraProvider = provider
+                          val resSel = ResolutionSelector.Builder().setResolutionStrategy(
+                              ResolutionStrategy(Size(1600, 1200), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                          ).build()
+                          val preview = Preview.Builder().setResolutionSelector(resSel).build().also { it.surfaceProvider = binding.previewView.surfaceProvider }
+                          val capture = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).setResolutionSelector(resSel).build()
+                          imageCapture = capture
+                          provider.unbindAll()
+                          camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, capture)
+                          binding.btnFlash.isVisible = camera?.cameraInfo?.hasFlashUnit() == true
+                          isTorchOn = false; binding.btnFlash.setImageResource(R.drawable.ic_flash_off)
+                      } catch (e: Exception) {
+                          Toast.makeText(this, getString(R.string.error_camera_init, e.localizedMessage ?: ""), Toast.LENGTH_LONG).show()
+                      }
+                  }, ContextCompat.getMainExecutor(this))
+              }
+
+              private fun decodeUpright(file: File): Bitmap? {
+                  if (!file.exists() || file.length() == 0L) return null
+                  val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                  BitmapFactory.decodeFile(file.absolutePath, opts)
+                  if (opts.outWidth <= 0 || opts.outHeight <= 0) return null
+                  var sample = 1
+                  while ((max(opts.outWidth, opts.outHeight) / sample) > 2400) sample *= 2
+                  val bmp = BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
+                  val deg = try {
+                      when (ExifInterface(file.absolutePath).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                          ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                          ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                          ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                          else -> 0
+                      }
+                  } catch (_: Exception) { 0 }
+                  if (deg == 0) return bmp
+                  val rot = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, Matrix().apply { postRotate(deg.toFloat()) }, true)
+                  if (rot != bmp) bmp.recycle()
+                  return rot
+              }
+
+              private fun capturePhoto() {
+                  val cap = imageCapture ?: return
+                  isBusy = true; binding.progressBar.isVisible = true; binding.btnCapture.isEnabled = false
+                  val tmp = File(cacheDir, "ocr_capture.jpg")
+                  cap.takePicture(ImageCapture.OutputFileOptions.Builder(tmp).build(), cameraExecutor,
+                      object : ImageCapture.OnImageSavedCallback {
+                          override fun onImageSaved(out: ImageCapture.OutputFileResults) {
+                              val bmp = try { decodeUpright(tmp) } finally { tmp.delete() }
+                              runOnUiThread {
+                                  if (bmp == null) { finishBusy(); Toast.makeText(this@MainActivity, R.string.error_image_decode, Toast.LENGTH_LONG).show(); return@runOnUiThread }
+                                  enterResultMode(bmp); runOcr(bmp)
+                              }
+                          }
+                          override fun onError(ex: ImageCaptureException) {
+                              tmp.delete()
+                              runOnUiThread { finishBusy(); Toast.makeText(this@MainActivity, getString(R.string.error_capture_failed, ex.localizedMessage ?: ""), Toast.LENGTH_LONG).show() }
+                          }
+                      })
+              }
+
+              private fun enterResultMode(bmp: Bitmap) {
+                  isResultMode = true; cameraProvider?.unbindAll(); camera = null; isTorchOn = false
+                  capturedBitmap?.recycle(); capturedBitmap = bmp
+                  binding.previewView.isVisible = false; binding.cameraControls.isVisible = false
+                  binding.resultContainer.isVisible = true; binding.resultTopBar.isVisible = true
+                  binding.capturedImageView.setImageBitmap(bmp)
+                  binding.ocrOverlay.setOcrData(bmp.width, bmp.height, emptyList())
+                  binding.selectionCard.isVisible = false; binding.txtHint.isVisible = true
+                  binding.txtHint.text = getString(R.string.recognizing_text); binding.btnCopyAll.isEnabled = false
+              }
+
+              private fun runOcr(bmp: Bitmap) {
+                  ocrEngine.recognize(bmp, onSuccess = { res ->
+                      if (!isResultMode) return@recognize
+                      finishBusy(); lastOcrResult = res
+                      val regions = activeRegions(res)
+                      binding.ocrOverlay.setOcrData(bmp.width, bmp.height, regions)
+                      binding.btnCopyAll.isEnabled = res.fullText.isNotBlank() || regions.isNotEmpty()
+                      binding.btnGranularity.isVisible = res.blocks.isNotEmpty() && res.lines.isNotEmpty()
+                      binding.btnGranularity.text = getString(if (granularity == Granularity.LINE) R.string.mode_lines else R.string.mode_blocks)
+                      binding.txtHint.isVisible = true
+                      binding.txtHint.text = if (regions.isEmpty()) getString(R.string.no_text_detected) else getString(R.string.tap_box_hint, regions.size)
+                  }, onError = { err ->
+                      if (!isResultMode) return@recognize
+                      finishBusy()
+                      val msg = if (MlKitOcrEngine.isModelDownloading(err)) getString(R.string.error_model_downloading)
+                      else getString(R.string.error_ocr_failed, err.localizedMessage ?: "")
+                      binding.txtHint.isVisible = true; binding.txtHint.text = msg
+                      Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                  })
+              }
+
+              private fun activeRegions(res: OcrResult) = if (granularity == Granularity.LINE) res.lines.ifEmpty { res.blocks } else res.blocks.ifEmpty { res.lines }
+
+              private fun returnToCamera() {
+                  isResultMode = false; isBusy = false; lastOcrResult = null
+                  binding.ocrOverlay.setOcrData(0, 0, emptyList()); binding.capturedImageView.setImageDrawable(null)
+                  capturedBitmap?.recycle(); capturedBitmap = null
+                  binding.resultContainer.isVisible = false; binding.resultTopBar.isVisible = false
+                  binding.selectionCard.isVisible = false; binding.progressBar.isVisible = false
+                  binding.previewView.isVisible = true; binding.cameraControls.isVisible = true; binding.btnCapture.isEnabled = true
+                  startCamera()
+              }
+
+              private fun copyText(text: String, msg: String) {
+                  if (text.isBlank()) return
+                  (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("OCR", text))
+                  Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+              }
+
+              private fun finishBusy() { isBusy = false; binding.progressBar.isVisible = false; binding.btnCapture.isEnabled = true }
+
+              override fun onDestroy() {
+                  super.onDestroy(); cameraProvider?.unbindAll(); ocrEngine.close(); cameraExecutor.shutdown()
+                  capturedBitmap?.recycle(); capturedBitmap = null
+              }
+          }
+          """
+
+          files["app/src/main/res/layout/activity_main.xml"] = """<?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:app="http://schemas.android.com/apk/res-auto"
+              android:layout_width="match_parent" android:layout_height="match_parent" android:background="@color/surface_dark">
+              <androidx.camera.view.PreviewView android:id="@+id/previewView" android:layout_width="match_parent" android:layout_height="match_parent" app:implementationMode="performance" app:scaleType="fitCenter" />
+              <FrameLayout android:id="@+id/resultContainer" android:layout_width="match_parent" android:layout_height="match_parent" android:visibility="gone">
+                  <ImageView android:id="@+id/capturedImageView" android:layout_width="match_parent" android:layout_height="match_parent" android:contentDescription="@string/app_name" android:scaleType="fitCenter" />
+                  <com.snapocr.app.OcrOverlayView android:id="@+id/ocrOverlay" android:layout_width="match_parent" android:layout_height="match_parent" />
+              </FrameLayout>
+              <LinearLayout android:id="@+id/resultTopBar" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_gravity="top" android:background="#88000000" android:gravity="center_vertical" android:orientation="horizontal" android:paddingStart="12dp" android:paddingTop="36dp" android:paddingEnd="12dp" android:paddingBottom="12dp" android:visibility="gone">
+                  <ImageButton android:id="@+id/btnRetake" android:layout_width="40dp" android:layout_height="40dp" android:background="@drawable/bg_pill" android:contentDescription="@string/cd_retake" android:padding="8dp" android:src="@drawable/ic_retake" app:tint="@color/on_dark" />
+                  <View android:layout_width="0dp" android:layout_height="1dp" android:layout_weight="1" />
+                  <com.google.android.material.button.MaterialButton android:id="@+id/btnGranularity" style="@style/Widget.Material3.Button.TonalButton" android:layout_width="wrap_content" android:layout_height="38dp" android:layout_marginEnd="8dp" android:insetTop="0dp" android:insetBottom="0dp" android:minWidth="0dp" android:paddingStart="12dp" android:paddingEnd="12dp" android:text="@string/mode_lines" android:textColor="@color/on_dark" android:textSize="12sp" app:backgroundTint="@color/pill_bg" />
+                  <com.google.android.material.button.MaterialButton android:id="@+id/btnCopyAll" style="@style/Widget.Material3.Button" android:layout_width="wrap_content" android:layout_height="38dp" android:insetTop="0dp" android:insetBottom="0dp" android:minWidth="0dp" android:paddingStart="14dp" android:paddingEnd="14dp" android:text="@string/copy_all" android:textColor="@color/on_accent" android:textSize="13sp" app:backgroundTint="@color/accent" />
+              </LinearLayout>
+              <TextView android:id="@+id/txtHint" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_gravity="bottom|center_horizontal" android:layout_marginBottom="28dp" android:background="@drawable/bg_pill" android:paddingStart="16dp" android:paddingTop="8dp" android:paddingEnd="16dp" android:paddingBottom="8dp" android:textColor="@color/on_dark" android:textSize="13sp" android:visibility="gone" />
+              <com.google.android.material.card.MaterialCardView android:id="@+id/selectionCard" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_gravity="bottom" android:layout_margin="12dp" android:visibility="gone" app:cardBackgroundColor="#E6161D26" app:cardCornerRadius="16dp" app:strokeColor="#33FFFFFF" app:strokeWidth="1dp">
+                  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="14dp">
+                      <ScrollView android:layout_width="match_parent" android:layout_height="wrap_content">
+                          <TextView android:id="@+id/txtSelectedText" android:layout_width="match_parent" android:layout_height="wrap_content" android:maxHeight="150dp" android:textColor="@color/on_dark" android:textDirection="anyRtl" android:textIsSelectable="true" android:textSize="15sp" />
+                      </ScrollView>
+                      <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="10dp" android:gravity="end|center_vertical" android:orientation="horizontal">
+                          <ImageButton android:id="@+id/btnClearSelection" android:layout_width="36dp" android:layout_height="36dp" android:layout_marginEnd="8dp" android:background="@drawable/bg_pill" android:contentDescription="@string/cd_clear" android:padding="6dp" android:src="@drawable/ic_close" app:tint="@color/on_dark" />
+                          <com.google.android.material.button.MaterialButton android:id="@+id/btnCopySelected" style="@style/Widget.Material3.Button" android:layout_width="wrap_content" android:layout_height="38dp" android:insetTop="0dp" android:insetBottom="0dp" android:text="@string/copy_selected" android:textColor="@color/on_accent" android:textSize="13sp" app:backgroundTint="@color/accent" />
+                      </LinearLayout>
+                  </LinearLayout>
+              </com.google.android.material.card.MaterialCardView>
+              <FrameLayout android:id="@+id/cameraControls" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_gravity="bottom" android:padding="24dp">
+                  <ImageButton android:id="@+id/btnFlash" android:layout_width="44dp" android:layout_height="44dp" android:layout_gravity="start|center_vertical" android:background="@drawable/bg_pill" android:contentDescription="@string/cd_flash" android:padding="10dp" android:src="@drawable/ic_flash_off" app:tint="@color/on_dark" />
+                  <ImageButton android:id="@+id/btnCapture" android:layout_width="72dp" android:layout_height="72dp" android:layout_gravity="center" android:background="@android:color/transparent" android:contentDescription="@string/cd_capture" android:src="@drawable/ic_shutter" />
+              </FrameLayout>
+              <ProgressBar android:id="@+id/progressBar" android:layout_width="44dp" android:layout_height="44dp" android:layout_gravity="center" android:indeterminateTint="@color/accent" android:visibility="gone" />
+              <LinearLayout android:id="@+id/permissionContainer" android:layout_width="match_parent" android:layout_height="match_parent" android:background="@color/surface_dark" android:gravity="center" android:orientation="vertical" android:padding="32dp" android:visibility="gone">
+                  <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:gravity="center" android:text="@string/permission_title" android:textColor="@color/on_dark" android:textSize="18sp" android:textStyle="bold" />
+                  <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:gravity="center" android:text="@string/permission_message" android:textColor="#94A3B8" android:textSize="14sp" />
+                  <com.google.android.material.button.MaterialButton android:id="@+id/btnGrantPermission" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="20dp" android:text="@string/grant_camera_permission" android:textColor="@color/on_accent" app:backgroundTint="@color/accent" />
+              </LinearLayout>
+          </FrameLayout>
+          """
+
+          files["app/src/main/res/values/colors.xml"] = """<?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="surface_dark">#0B0F14</color>
+              <color name="pill_bg">#AA1E293B</color>
+              <color name="accent">#38BDF8</color>
+              <color name="on_accent">#04131D</color>
+              <color name="on_dark">#F8FAFC</color>
+          </resources>
+          """
+
+          files["app/src/main/res/values/strings.xml"] = """<?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">SnapOCR</string>
+              <string name="copy_all">Copy All</string>
+              <string name="copy_selected">Copy Selected</string>
+              <string name="copied_all">Copied all text</string>
+              <string name="copied_selected">Copied selected text</string>
+              <string name="mode_lines">Lines</string>
+              <string name="mode_blocks">Blocks</string>
+              <string name="recognizing_text">Recognizing text…</string>
+              <string name="no_text_detected">No text detected. Tap retake.</string>
+              <string name="tap_box_hint">Tap highlighted text (%1$d found)</string>
+              <string name="permission_title">Camera Access Needed</string>
+              <string name="permission_message">SnapOCR needs camera access to scan text on-device.</string>
+              <string name="grant_camera_permission">Allow Camera</string>
+              <string name="error_camera_init">Camera error: %1$s</string>
+              <string name="error_capture_failed">Capture failed: %1$s</string>
+              <string name="error_image_decode">Could not decode photo.</string>
+              <string name="error_model_downloading">OCR model downloading via Google Play Services. Retry shortly.</string>
+              <string name="error_ocr_failed">OCR failed: %1$s</string>
+              <string name="cd_retake">Retake</string>
+              <string name="cd_clear">Clear</string>
+              <string name="cd_flash">Flash</string>
+              <string name="cd_capture">Capture</string>
+          </resources>
+          """
+
+          files["app/src/main/res/values/themes.xml"] = """<?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.SnapOCR" parent="Theme.Material3.DayNight.NoActionBar">
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@color/surface_dark</item>
+                  <item name="android:windowBackground">@color/surface_dark</item>
+              </style>
+          </resources>
+          """
+
+          files["app/src/main/res/drawable/bg_pill.xml"] = """<?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="@color/pill_bg" /><corners android:radius="24dp" />
+          </shape>
+          """
+
+          files["app/src/main/res/drawable/ic_shutter.xml"] = """<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="72dp" android:height="72dp" android:viewportWidth="72" android:viewportHeight="72">
+              <path android:fillColor="#00000000" android:pathData="M36,4a32,32 0 1,0 0,64a32,32 0 1,0 0,-64z" android:strokeWidth="4" android:strokeColor="#FFFFFFFF" />
+              <path android:fillColor="#FFFFFFFF" android:pathData="M36,11a25,25 0 1,0 0,50a25,25 0 1,0 0,-50z" />
+          </vector>
+          """
+
+          files["app/src/main/res/drawable/ic_flash_off.xml"] = """<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M3.27,3L2,4.27l5,5V13h3v9l3.58,-6.14L17.73,20 19,18.73 3.27,3zM17,10h-4l4,-8H7v2.18l8.46,8.46L17,10z" />
+          </vector>
+          """
+
+          files["app/src/main/res/drawable/ic_flash_on.xml"] = """<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M7,2v11h3v9l7,-12h-4l4,-8z" />
+          </vector>
+          """
+
+          files["app/src/main/res/drawable/ic_close.xml"] = """<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M19,6.41L17.59,5 12,10.59 6.41,5 5,6.41 10.59,12 5,17.59 6.41,19 12,13.41 17.59,19 19,17.59 13.41,12z" />
+          </vector>
+          """
+
+          files["app/src/main/res/drawable/ic_retake.xml"] = """<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M20,11H7.83l5.59,-5.59L12,4l-8,8 8,8 1.41,-1.41L7.83,13H20v-2z" />
+          </vector>
+          """
+
+          files["app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml"] = """<?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/surface_dark" />
+              <foreground android:drawable="@drawable/ic_shutter" />
+          </adaptive-icon>
+          """
+
+          files["app/src/test/java/com/snapocr/app/OcrReadingOrderTest.kt"] = """package com.snapocr.app
+          import org.junit.Assert.*
+          import org.junit.Test
+          class OcrReadingOrderTest {
+              @Test fun detectsRtl() {
+                  assertTrue(OcrEngine.containsRtlScript("سلام"))
+                  assertFalse(OcrEngine.containsRtlScript("Hello"))
+              }
+              @Test fun sortsLtr() {
+                  val a = TextRegion(1, "World", Box(120, 10, 220, 40), Granularity.LINE)
+                  val b = TextRegion(2, "Hello", Box(10, 12, 100, 42), Granularity.LINE)
+                  assertEquals(listOf("Hello", "World"), OcrEngine.sortForReadingOrder(listOf(a, b)).map { it.text })
+              }
+          }
+          """
+
+          import textwrap
+          for path, content in files.items():
+              p = Path(path)
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(textwrap.dedent(content).lstrip(), encoding="utf-8")
+          PYEOF
+
+      - name: Commit generated source files to repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || (git commit -m "Add SnapOCR Android source files [skip ci]" && git push)
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Run Unit Tests
+        run: gradle testReleaseUnitTest
+
+      - name: Build Release APK
+        run: gradle assembleRelease
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapocr-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+
+      - name: Publish Release with APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete v1.0.0 --yes || true
+          gh release create v1.0.0 app/build/outputs/apk/release/app-release.apk --title "SnapOCR v1.0.0" --notes "Lightweight on-device CameraX + ML Kit OCR APK (Android 7.0+)"
